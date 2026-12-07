@@ -63,6 +63,10 @@
       display: inline-block; background: rgba(255,255,255,0.15); padding: 2px 8px;
       border-radius: 12px; font-size: 0.8rem; margin-left: 8px;
     }
+    .sync-status {
+      display: inline-block; font-size: 0.72rem; color: #2ecc71; margin-left: 6px;
+    }
+    .sync-status.syncing { color: #f39c12; }
     .btn-leave {
       background: rgba(255,255,255,0.2); border: none; color: #fff; padding: 6px 10px;
       border-radius: 6px; font-size: 0.8rem; cursor: pointer;
@@ -233,6 +237,7 @@
       <div class="room-info-text">
         合言葉：<span class="room-code-display" id="displayRoomCode">------</span>
         <span class="my-name-badge" id="displayMyName">自分</span>
+        <span class="sync-status" id="syncStatus">● 同期済</span>
       </div>
       <button type="button" class="btn-leave" id="btnLeaveRoom">退室</button>
     </div>
@@ -383,6 +388,12 @@
   </div>
 
   <script>
+    // =========================================================================
+    // 【重要】ここにデプロイした Cloudflare Workers の URL を設定してください
+    // 例: "https://warikan-api.your-subdomain.workers.dev"
+    // =========================================================================
+    const API_URL = "https://warikan-api.YOUR_SUBDOMAIN.workers.dev";
+
     let currentRoomCode = null;
     let myNickname = "";
     let members = [];
@@ -390,7 +401,10 @@
     let currentCategory = "facility";
     let editingId = null;
     let currentCalcMode = "split";
-    let currentDiscountType = "yen"; // "yen" (円引き) または "percent" (％引き)
+    let currentDiscountType = "yen";
+    let pollingTimer = null;
+    let isSyncing = false;
+    let lastCsvCache = "";
 
     const categoryNames = {
       facility: "利用料金",
@@ -407,6 +421,13 @@
       dessert: "例：パフェ、ソフトクリーム",
       coupon: "例：会員アプリ割引、LINEクーポン"
     };
+
+    function setSyncStatus(stateText, syncing) {
+      const el = document.getElementById("syncStatus");
+      if (!el) return;
+      el.textContent = stateText;
+      el.classList.toggle("syncing", !!syncing);
+    }
 
     function generateRoomCode(length) {
       const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -435,7 +456,6 @@
       return rawName;
     }
 
-    // 通常アイテム1件の合計金額を算出するヘルパー関数
     function getNormalItemTotal(item) {
       const payers = item.payers || [];
       const mode = item.calcMode || "split";
@@ -445,7 +465,6 @@
       return mode === "per_person" ? (baseAmount * payers.length) : baseAmount;
     }
 
-    // クーポン以外の通常項目の合計金額を算出
     function getNonCouponGrandTotal() {
       let sum = 0;
       items.forEach(item => {
@@ -456,7 +475,6 @@
       return sum;
     }
 
-    // クーポンアイテムの実際の割引額（プラスの数値）を計算する関数
     function calculateCouponDiscountAmount(couponItem) {
       const dType = couponItem.discountType || "yen";
       const val = couponItem.unitPrice !== undefined ? couponItem.unitPrice : couponItem.price;
@@ -472,38 +490,162 @@
             targetBasePrice = getNormalItemTotal(targetObj);
           }
         }
-        // ％引きの正確な計算（勝手な切り上げ・四捨五入の改変なし）
         return targetBasePrice * (val / 100);
       } else {
-        // 円引き（単価 × 数量）
         return val * qty;
       }
     }
 
-    function enterRoom(code, nick) {
-      currentRoomCode = code;
-      myNickname = nick;
+    // =========================================================================
+    // GitHub CSV 同期ロジック（追記ログ方式：競合に強く削除・編集も完全再現）
+    // CSV列構成: action,id,category,name,unitPrice,qty,calcMode,discountType,targetItemId,payers
+    // =========================================================================
+    function escapeCsvField(str) {
+      return String(str ?? "")
+        .replace(/,/g, "、")
+        .replace(/\r?\n/g, " ")
+        .trim();
+    }
 
-      document.getElementById("displayRoomCode").innerText = code;
-      document.getElementById("displayMyName").innerText = "あなた: " + nick;
-      document.getElementById("lobbyScreen").style.display = "none";
-      document.getElementById("mainScreen").style.display = "block";
+    function buildCsvLine(action, payload) {
+      const cols = [
+        action,
+        escapeCsvField(payload.id),
+        escapeCsvField(payload.category),
+        escapeCsvField(payload.name),
+        payload.unitPrice ?? 0,
+        payload.qty ?? 1,
+        escapeCsvField(payload.calcMode),
+        escapeCsvField(payload.discountType),
+        escapeCsvField(payload.targetItemId),
+        (payload.payers || []).map(p => escapeCsvField(p)).join("|")
+      ];
+      return cols.join(",");
+    }
 
-      loadRoomData();
-      if (!members.includes(myNickname)) {
-        members.push(myNickname);
-        saveRoomData();
+    function rebuildStateFromCsv(csvText) {
+      const nextMembers = [];
+      const itemMap = new Map();
+
+      if (csvText && csvText.trim() !== "") {
+        const lines = csvText.trim().split(/\r?\n/);
+        lines.forEach((line, idx) => {
+          // 1行目がヘッダー行ならスキップ
+          if (idx === 0 && line.startsWith("action,")) return;
+          if (!line.trim()) return;
+
+          const parts = line.split(",");
+          const action = parts[0];
+          const id = parts[1];
+          const category = parts[2];
+          const name = parts[3];
+          const unitPrice = parseFloat(parts[4]) || 0;
+          const qty = parseInt(parts[5], 10) || 1;
+          const calcMode = parts[6] || "split";
+          const discountType = parts[7] || null;
+          const targetItemId = parts[8] || null;
+          const payers = parts[9] ? parts[9].split("|").filter(Boolean) : [];
+
+          if (action === "MEMBER_ADD") {
+            if (name && !nextMembers.includes(name)) {
+              nextMembers.push(name);
+            }
+          } else if (action === "MEMBER_DEL") {
+            const mIdx = nextMembers.indexOf(name);
+            if (mIdx !== -1) nextMembers.splice(mIdx, 1);
+          } else if (action === "ITEM_UPSERT") {
+            itemMap.set(String(id), {
+              id: id,
+              category: category,
+              payers: payers,
+              itemName: name,
+              unitPrice: unitPrice,
+              qty: qty,
+              calcMode: calcMode,
+              discountType: discountType || null,
+              targetItemId: targetItemId || null,
+              price: unitPrice * qty
+            });
+          } else if (action === "ITEM_DEL") {
+            itemMap.delete(String(id));
+            itemMap.forEach(it => {
+              if (it.category === "coupon" && String(it.targetItemId) === String(id)) {
+                it.targetItemId = "ALL_TOTAL";
+              }
+            });
+          }
+        });
       }
-      render();
+
+      members = nextMembers;
+      items = Array.from(itemMap.values());
     }
 
-    function saveRoomData() {
+    async function appendCsvAction(action, payload) {
       if (!currentRoomCode) return;
-      const data = { members: members, items: items };
-      localStorage.setItem("warikan_room_" + currentRoomCode, JSON.stringify(data));
+      const line = buildCsvLine(action, payload);
+
+      // オフライン・URL未設定時のフォールバック（ローカルストレージ）
+      if (API_URL.includes("YOUR_SUBDOMAIN")) {
+        saveLocalFallback();
+        return;
+      }
+
+      setSyncStatus("● 保存中...", true);
+      try {
+        const res = await fetch(`${API_URL}?room=${encodeURIComponent(currentRoomCode)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ line })
+        });
+        if (!res.ok) {
+          throw new Error("HTTP " + res.status);
+        }
+        setSyncStatus("● 同期済", false);
+        await syncFromServer(true);
+      } catch (err) {
+        console.error("CSV保存エラー:", err);
+        setSyncStatus("● 通信エラー", true);
+        alert("サーバーへの保存に失敗しました。通信環境を確認してください。");
+      }
     }
 
-    function loadRoomData() {
+    async function syncFromServer(forceRender = false) {
+      if (!currentRoomCode || isSyncing) return;
+
+      if (API_URL.includes("YOUR_SUBDOMAIN")) {
+        loadLocalFallback();
+        render();
+        return;
+      }
+
+      isSyncing = true;
+      try {
+        const res = await fetch(`${API_URL}?room=${encodeURIComponent(currentRoomCode)}`);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        const csvText = data.csv || "";
+
+        if (forceRender || csvText !== lastCsvCache) {
+          lastCsvCache = csvText;
+          rebuildStateFromCsv(csvText);
+          render();
+        }
+        setSyncStatus("● 同期済", false);
+      } catch (err) {
+        console.error("CSV取得エラー:", err);
+        setSyncStatus("● 再接続中...", true);
+      } finally {
+        isSyncing = false;
+      }
+    }
+
+    function saveLocalFallback() {
+      if (!currentRoomCode) return;
+      localStorage.setItem("warikan_room_" + currentRoomCode, JSON.stringify({ members, items }));
+    }
+
+    function loadLocalFallback() {
       if (!currentRoomCode) return;
       const saved = localStorage.getItem("warikan_room_" + currentRoomCode);
       if (saved) {
@@ -521,12 +663,32 @@
       }
     }
 
-    window.addEventListener("storage", function(e) {
-      if (currentRoomCode && e.key === "warikan_room_" + currentRoomCode) {
-        loadRoomData();
+    async function enterRoom(code, nick) {
+      currentRoomCode = code;
+      myNickname = nick;
+      lastCsvCache = "";
+      members = [];
+      items = [];
+
+      document.getElementById("displayRoomCode").innerText = code;
+      document.getElementById("displayMyName").innerText = "あなた: " + nick;
+      document.getElementById("lobbyScreen").style.display = "none";
+      document.getElementById("mainScreen").style.display = "block";
+
+      // まずサーバーの最新状態を取得
+      await syncFromServer(true);
+
+      // 自分がまだ参加者リストにいなければ自動追加してCSVに追記
+      if (!members.includes(myNickname)) {
+        members.push(myNickname);
         render();
+        await appendCsvAction("MEMBER_ADD", { id: "m_" + Date.now(), name: myNickname });
       }
-    });
+
+      // 5秒ごとに自動ポーリング同期
+      if (pollingTimer) clearInterval(pollingTimer);
+      pollingTimer = setInterval(() => syncFromServer(false), 5000);
+    }
 
     document.getElementById("btnCreateRoom").addEventListener("click", function() {
       const nick = getValidNickname();
@@ -548,11 +710,15 @@
 
     document.getElementById("btnLeaveRoom").addEventListener("click", function() {
       currentRoomCode = null;
+      if (pollingTimer) {
+        clearInterval(pollingTimer);
+        pollingTimer = null;
+      }
       document.getElementById("mainScreen").style.display = "none";
       document.getElementById("lobbyScreen").style.display = "block";
     });
 
-    document.getElementById("btnAddMember").addEventListener("click", function() {
+    document.getElementById("btnAddMember").addEventListener("click", async function() {
       const input = document.getElementById("newMemberName");
       const name = input.value.trim();
       if (!name) {
@@ -565,11 +731,11 @@
       }
       members.push(name);
       input.value = "";
-      saveRoomData();
       render();
+      await appendCsvAction("MEMBER_ADD", { id: "m_" + Date.now(), name });
     });
 
-    function removeMember(name) {
+    async function removeMember(name) {
       if (members.length <= 1) {
         alert("最低1人のメンバーが必要です。");
         return;
@@ -580,8 +746,8 @@
         return;
       }
       members = members.filter(m => m !== name);
-      saveRoomData();
       render();
+      await appendCsvAction("MEMBER_DEL", { id: "m_" + Date.now(), name });
     }
 
     function setCalcMode(mode) {
@@ -611,7 +777,6 @@
     document.getElementById("discountYen").addEventListener("click", () => setDiscountType("yen"));
     document.getElementById("discountPercent").addEventListener("click", () => setDiscountType("percent"));
 
-    // クーポン適用対象プルダウンの中身（登録済みの利用料金・フード等）を最新化
     function populateCouponTargetSelect(selectedTargetId) {
       const select = document.getElementById("couponTargetItemSelect");
       select.innerHTML = '<option value="ALL_TOTAL">💰 会計全体に対して使用</option>';
@@ -632,7 +797,6 @@
       }
     }
 
-    // 特定項目を選んだら、その項目を頼んだ人を自動でチェック状態にする
     document.getElementById("couponTargetItemSelect").addEventListener("change", function() {
       const val = this.value;
       if (val === "ALL_TOTAL") {
@@ -646,7 +810,6 @@
       updateCouponPreview();
     });
 
-    // クーポン割引額のリアルタイムプレビュー更新
     function updateCouponPreview() {
       const activeCat = editingId !== null ? document.getElementById("categorySelect").value : currentCategory;
       if (activeCat !== "coupon") return;
@@ -807,7 +970,7 @@
       editingId = null;
     });
 
-    document.getElementById("btnSaveItem").addEventListener("click", function() {
+    document.getElementById("btnSaveItem").addEventListener("click", async function() {
       const checkedBoxes = document.querySelectorAll('input[name="payer"]:checked');
       const payers = Array.from(checkedBoxes).map(cb => cb.value);
       if (payers.length === 0) {
@@ -868,21 +1031,32 @@
 
       document.getElementById("inputModal").style.display = "none";
       editingId = null;
-      saveRoomData();
       render();
+
+      await appendCsvAction("ITEM_UPSERT", {
+        id: itemObj.id,
+        category: itemObj.category,
+        name: itemObj.itemName,
+        unitPrice: itemObj.unitPrice,
+        qty: itemObj.qty,
+        calcMode: itemObj.calcMode,
+        discountType: itemObj.discountType,
+        targetItemId: itemObj.targetItemId,
+        payers: itemObj.payers
+      });
     });
 
-    function deleteItem(event, id) {
+    async function deleteItem(event, id) {
       event.stopPropagation();
-      // 削除される項目に紐づいていたクーポンがある場合は「会計全体」へフォールバックさせる
       items.forEach(i => {
         if (i.category === "coupon" && String(i.targetItemId) === String(id)) {
           i.targetItemId = "ALL_TOTAL";
         }
       });
       items = items.filter(item => String(item.id) !== String(id));
-      saveRoomData();
       render();
+
+      await appendCsvAction("ITEM_DEL", { id: id });
     }
 
     function render() {
@@ -1001,12 +1175,10 @@
         }
       });
 
-      // 精算計算（まず通常項目を合算し、次にクーポン割引を差し引く）
       let totals = {};
       members.forEach(m => totals[m] = 0);
       let grandTotal = 0;
 
-      // 1. 通常項目の計算
       items.forEach(item => {
         if (item.category === "coupon") return;
         const payers = item.payers || [];
@@ -1031,7 +1203,6 @@
         }
       });
 
-      // 2. クーポン項目の差し引き計算
       items.forEach(item => {
         if (item.category !== "coupon") return;
         const payers = item.payers || [];
